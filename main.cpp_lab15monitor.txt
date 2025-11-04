@@ -1,0 +1,410 @@
+#include "monitor.h"
+#include <iostream>
+#include <queue>
+#include <string>
+#include <chrono>
+#include <iomanip>
+#include <sstream>
+#include <pthread.h>
+#include <vector>
+#include <unistd.h>
+
+struct Statistics {
+    int evenProduced = 0;
+    int oddProduced = 0;
+    int evenConsumed = 0;
+    int oddConsumed = 0;
+    double executionTime = 0.0;
+};
+
+class FifoMonitor : public Monitor {
+private:
+    std::queue<int> fifo;
+    int evenCount;
+    int oddCount;
+    Condition canProduceEven;
+    Condition canProduceOdd;
+    Condition canConsumeEven;
+    Condition canConsumeOdd;
+    Statistics stats;
+
+    int generateNumber(bool even) {
+        static int evenNum = 2;
+        static int oddNum = 1;
+        if (even) {
+            int result = evenNum;
+            evenNum = (evenNum + 2) % 50;
+            if (evenNum == 0) evenNum = 2;
+            return result;
+        } else {
+            int result = oddNum;
+            oddNum = (oddNum + 2) % 50;
+            if (oddNum == 1) oddNum = 3;
+            return result;
+        }
+    }
+
+    void printBuffer() {
+        std::cout << "Bufor [" << fifo.size() << "] (P:" << evenCount 
+                  << "/NP:" << oddCount << "): ";
+        std::queue<int> temp = fifo;
+        while (!temp.empty()) {
+            std::cout << temp.front();
+            temp.pop();
+            if (!temp.empty()) std::cout << ", ";
+        }
+        std::cout << std::endl;
+    }
+
+public:
+    FifoMonitor() : evenCount(0), oddCount(0) {}
+
+    Statistics getStats() { 
+        return stats; 
+    }
+
+    void fillBuffer() {
+        for (int i = 0; i < 10; i++) {
+            if (i % 2 == 0) {
+                produceEven();
+            } else {
+                produceOdd();
+            }
+            usleep(10000); // Krótka przerwa między produkcją
+        }
+    }
+
+    void produceEven() {
+        enter();
+        while (evenCount >= 10 || fifo.size() >= 15) {
+            wait(canProduceEven);
+        }
+        
+        int num = generateNumber(true);
+        fifo.push(num);
+        evenCount++;
+        stats.evenProduced++;
+        
+        std::cout << "[A1] Dodano liczbę parzystą: " << num << std::endl;
+        printBuffer();
+
+        if (fifo.size() >= 3) signal(canConsumeEven);
+        if (fifo.size() >= 7) signal(canConsumeOdd);
+        
+        leave();
+    }
+
+    void produceOdd() {
+        enter();
+        while (evenCount <= oddCount || fifo.size() >= 15) {
+            wait(canProduceOdd);
+        }
+        
+        int num = generateNumber(false);
+        fifo.push(num);
+        oddCount++;
+        stats.oddProduced++;
+        
+        std::cout << "[A2] Dodano liczbę nieparzystą: " << num << std::endl;
+        printBuffer();
+
+        if (fifo.size() >= 3) signal(canConsumeEven);
+        if (fifo.size() >= 7) signal(canConsumeOdd);
+        
+        leave();
+    }
+
+    void consumeEven() {
+        enter();
+        while (fifo.empty() || fifo.size() < 3) {
+            wait(canConsumeEven);
+        }
+        
+        int frontValue = fifo.front();
+        if (frontValue % 2 == 0) {
+            fifo.pop();
+            evenCount--;
+            stats.evenConsumed++;
+            
+            std::cout << "[B1] Pobrano liczbę parzystą: " << frontValue << std::endl;
+            printBuffer();
+
+            if (evenCount < 10) signal(canProduceEven);
+            if (evenCount > oddCount) signal(canProduceOdd);
+        } else {
+            signal(canConsumeOdd);
+        }
+        
+        leave();
+    }
+
+    void consumeOdd() {
+        enter();
+        while (fifo.empty() || fifo.size() < 7) {
+            wait(canConsumeOdd);
+        }
+        
+        int frontValue = fifo.front();
+        if (frontValue % 2 != 0) {
+            fifo.pop();
+            oddCount--;
+            stats.oddConsumed++;
+            
+            std::cout << "[B2] Pobrano liczbę nieparzystą: " << frontValue << std::endl;
+            printBuffer();
+
+            if (evenCount > oddCount) signal(canProduceOdd);
+        } else {
+            signal(canConsumeEven);
+        }
+        
+        leave();
+    }
+};
+
+struct ThreadArgs {
+    FifoMonitor* monitor;
+    int id;
+};
+
+void* producerEven(void* arg) {
+    ThreadArgs* args = (ThreadArgs*)arg;
+    while(true) {
+        args->monitor->produceEven();
+        usleep(100000);
+    }
+    return nullptr;
+}
+
+void* producerOdd(void* arg) {
+    ThreadArgs* args = (ThreadArgs*)arg;
+    while(true) {
+        args->monitor->produceOdd();
+        usleep(100000);
+    }
+    return nullptr;
+}
+
+void* consumerEven(void* arg) {
+    ThreadArgs* args = (ThreadArgs*)arg;
+    while(true) {
+        args->monitor->consumeEven();
+        usleep(100000);
+    }
+    return nullptr;
+}
+
+void* consumerOdd(void* arg) {
+    ThreadArgs* args = (ThreadArgs*)arg;
+    while(true) {
+        args->monitor->consumeOdd();
+        usleep(100000);
+    }
+    return nullptr;
+}
+
+void printStats(const std::string& testName, const Statistics& stats) {
+    std::cout << "\nStatystyki testu " << testName << ":\n"
+              << std::setw(30) << std::left << "Czas wykonania: " << std::fixed << std::setprecision(5) << stats.executionTime << "s\n"
+              << std::setw(30) << std::left << "Wyprodukowano parzystych: " << stats.evenProduced << "\n"
+              << std::setw(30) << std::left << "Wyprodukowano nieparzystych: " << stats.oddProduced << "\n"
+              << std::setw(30) << std::left << "Skonsumowano parzystych: " << stats.evenConsumed << "\n"
+              << std::setw(30) << std::left << "Skonsumowano nieparzystych: " << stats.oddConsumed << "\n"
+              << std::string(50, '-') << std::endl;
+}
+
+int main(int argc, char* argv[]) {
+    try {
+        if (argc < 2) {
+            std::cerr << "Użycie: " << argv[0] << " <numer_testu> [-full]\n";
+            return 1;
+        }
+
+        int testNumber = std::stoi(argv[1]);
+        bool fullMode = (argc > 2 && std::string(argv[2]) == "-full");
+        
+        if (testNumber < 1 || testNumber > 10) {
+            throw std::invalid_argument("Numer testu musi być z zakresu 1-10");
+        }
+        
+        std::string testName = "test" + std::to_string(testNumber) + (fullMode ? "_full" : "_empty");
+
+        FifoMonitor monitor;
+        std::vector<pthread_t> threads;
+        std::vector<ThreadArgs*> threadArgs;
+
+        // Inicjalizacja bufora w trybie full
+        if (fullMode) {
+            std::cout << "Inicjalizacja bufora...\n";
+            monitor.fillBuffer();
+        }
+
+        std::cout << "Uruchamianie testu " + std::to_string(testNumber) + 
+            (fullMode ? " (pełny bufor)" : " (pusty bufor)") << std::endl;
+
+        auto startTime = std::chrono::system_clock::now();
+
+        switch(testNumber) {
+            case 1: {
+                std::cout << "Test: 1 A1 (producent parzystych)\n";
+                pthread_t tid;
+                ThreadArgs* args = new ThreadArgs{&monitor, 1};
+                threadArgs.push_back(args);
+                pthread_create(&tid, nullptr, producerEven, args);
+                threads.push_back(tid);
+                break;
+            }
+            case 2: {
+                std::cout << "Test: 1 A2 (producent nieparzystych)\n";
+                pthread_t tid;
+                ThreadArgs* args = new ThreadArgs{&monitor, 1};
+                threadArgs.push_back(args);
+                pthread_create(&tid, nullptr, producerOdd, args);
+                threads.push_back(tid);
+                break;
+            }
+            case 3: {
+                std::cout << "Test: 1 B1 (konsument parzystych)\n";
+                pthread_t tid;
+                ThreadArgs* args = new ThreadArgs{&monitor, 1};
+                threadArgs.push_back(args);
+                pthread_create(&tid, nullptr, consumerEven, args);
+                threads.push_back(tid);
+                break;
+            }
+            case 4: {
+                std::cout << "Test: 1 B2 (konsument nieparzystych)\n";
+                pthread_t tid;
+                ThreadArgs* args = new ThreadArgs{&monitor, 1};
+                threadArgs.push_back(args);
+                pthread_create(&tid, nullptr, consumerOdd, args);
+                threads.push_back(tid);
+                break;
+            }
+            case 5: {
+                std::cout << "Test: 1 A1, 1 A2\n";
+                pthread_t tid1, tid2;
+                ThreadArgs* args1 = new ThreadArgs{&monitor, 1};
+                ThreadArgs* args2 = new ThreadArgs{&monitor, 2};
+                threadArgs.push_back(args1);
+                threadArgs.push_back(args2);
+                pthread_create(&tid1, nullptr, producerEven, args1);
+                pthread_create(&tid2, nullptr, producerOdd, args2);
+                threads.push_back(tid1);
+                threads.push_back(tid2);
+                break;
+            }
+            case 6: {
+                std::cout << "Test: 1 B1, 1 B2\n";
+                pthread_t tid1, tid2;
+                ThreadArgs* args1 = new ThreadArgs{&monitor, 1};
+                ThreadArgs* args2 = new ThreadArgs{&monitor, 2};
+                threadArgs.push_back(args1);
+                threadArgs.push_back(args2);
+                pthread_create(&tid1, nullptr, consumerEven, args1);
+                pthread_create(&tid2, nullptr, consumerOdd, args2);
+                threads.push_back(tid1);
+                threads.push_back(tid2);
+                break;
+            }
+            case 7: {
+                std::cout << "Test: 1 A1, 1 B1\n";
+                pthread_t tid1, tid2;
+                ThreadArgs* args1 = new ThreadArgs{&monitor, 1};
+                ThreadArgs* args2 = new ThreadArgs{&monitor, 2};
+                threadArgs.push_back(args1);
+                threadArgs.push_back(args2);
+                pthread_create(&tid1, nullptr, producerEven, args1);
+                pthread_create(&tid2, nullptr, consumerEven, args2);
+                threads.push_back(tid1);
+                threads.push_back(tid2);
+                break;
+            }
+            case 8: {
+                std::cout << "Test: 1 A2, 1 B2\n";
+                pthread_t tid1, tid2;
+                ThreadArgs* args1 = new ThreadArgs{&monitor, 1};
+                ThreadArgs* args2 = new ThreadArgs{&monitor, 2};
+                threadArgs.push_back(args1);
+                threadArgs.push_back(args2);
+                pthread_create(&tid1, nullptr, producerOdd, args1);
+                pthread_create(&tid2, nullptr, consumerOdd, args2);
+                threads.push_back(tid1);
+                threads.push_back(tid2);
+                break;
+            }
+            case 9: {
+                std::cout << "Test: 1 A1, 1 A2, 1 B1, 1 B2\n";
+                pthread_t tid1, tid2, tid3, tid4;
+                ThreadArgs* args1 = new ThreadArgs{&monitor, 1};
+                ThreadArgs* args2 = new ThreadArgs{&monitor, 2};
+                ThreadArgs* args3 = new ThreadArgs{&monitor, 3};
+                ThreadArgs* args4 = new ThreadArgs{&monitor, 4};
+                threadArgs.push_back(args1);
+                threadArgs.push_back(args2);
+                threadArgs.push_back(args3);
+                threadArgs.push_back(args4);
+                pthread_create(&tid1, nullptr, producerEven, args1);
+                pthread_create(&tid2, nullptr, producerOdd, args2);
+                pthread_create(&tid3, nullptr, consumerEven, args3);
+                pthread_create(&tid4, nullptr, consumerOdd, args4);
+                threads.push_back(tid1);
+                threads.push_back(tid2);
+                threads.push_back(tid3);
+                threads.push_back(tid4);
+                break;
+            }
+            case 10: {
+                std::cout << "Test: 2 A1, 2 A2, 2 B1, 2 B2\n";
+                for (int i = 0; i < 2; i++) {
+                    pthread_t tid1, tid2, tid3, tid4;
+                    ThreadArgs* args1 = new ThreadArgs{&monitor, i*4 + 1};
+                    ThreadArgs* args2 = new ThreadArgs{&monitor, i*4 + 2};
+                    ThreadArgs* args3 = new ThreadArgs{&monitor, i*4 + 3};
+                    ThreadArgs* args4 = new ThreadArgs{&monitor, i*4 + 4};
+                    threadArgs.push_back(args1);
+                    threadArgs.push_back(args2);
+                    threadArgs.push_back(args3);
+                    threadArgs.push_back(args4);
+                    pthread_create(&tid1, nullptr, producerEven, args1);
+                    pthread_create(&tid2, nullptr, producerOdd, args2);
+                    pthread_create(&tid3, nullptr, consumerEven, args3);
+                    pthread_create(&tid4, nullptr, consumerOdd, args4);
+                    threads.push_back(tid1);
+                    threads.push_back(tid2);
+                    threads.push_back(tid3);
+                    threads.push_back(tid4);
+                }
+                break;
+            }
+            default:
+                throw std::invalid_argument("Nieprawidłowy numer testu");
+        }
+
+        sleep(3);
+
+        for (auto& thread : threads) {
+            pthread_cancel(thread);
+            pthread_join(thread, nullptr);
+        }
+
+       auto endTime = std::chrono::system_clock::now();
+        std::chrono::duration<double> elapsed = endTime - startTime;
+        Statistics finalStats = monitor.getStats();
+        finalStats.executionTime = elapsed.count();
+
+        printStats(testName, finalStats);
+
+        // Zwalnianie pamięci
+        for (auto arg : threadArgs) {
+            delete arg;
+        }
+        
+        return 0;
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Błąd: " << e.what() << "\n"
+                  << "Użycie: " << argv[0] << " <numer_testu> [-full]\n";
+        return 1;
+    }
+}
